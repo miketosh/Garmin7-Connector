@@ -524,6 +524,11 @@
       [
         "indicationBytes",
         "authenticated"
+      ],
+      [
+        "indicationBytes",
+        "authenticated",
+        "opcode"
       ]
     ]
   },
@@ -1009,6 +1014,141 @@
       ]
     ]
   },
+  "QA": {
+    "event": "KEKS_AUTH_REJECTED",
+    "variants": [
+      [
+        "count"
+      ]
+    ]
+  },
+  "QB": {
+    "event": "KEKS_BOND_SIGNAL",
+    "variants": [
+      [
+        "bytes",
+        "writes07"
+      ]
+    ]
+  },
+  "QE": {
+    "event": "KEKS_CERT_EARLY_BYTES",
+    "variants": [
+      [
+        "which",
+        "earlyAndTotal"
+      ]
+    ]
+  },
+  "QG": {
+    "event": "KEKS_CHUNK_PACING",
+    "variants": [
+      [
+        "modeAndGap",
+        "callbackMs",
+        "readMs",
+        "stalls"
+      ],
+      [
+        "modeAndGap",
+        "callbackMs",
+        "readMs"
+      ]
+    ]
+  },
+  "QJ": {
+    "event": "KEKS_ROUND_ACK_TIMING",
+    "variants": [
+      [
+        "status",
+        "sinceFrameMs",
+        "sinceCommandMs"
+      ],
+      [
+        "note=\"late\"",
+        "round",
+        "state"
+      ]
+    ]
+  },
+  "QK": {
+    "event": "KEKS_PACING_ACCEPTED",
+    "variants": [
+      [
+        "pacing",
+        "linkTries"
+      ]
+    ]
+  },
+  "QM": {
+    "event": "KEKS_AUTH_STATUS_MISSING",
+    "variants": [
+      [
+        "note=\"05-missing\""
+      ],
+      [
+        "note=\"05-lost-but-accepted\""
+      ],
+      [
+        "note=\"05-late\"",
+        "status",
+        "bond"
+      ]
+    ]
+  },
+  "QN": {
+    "event": "SIGNATURE_PAIR_READY",
+    "variants": [
+      [
+        "ok",
+        "elapsedMs",
+        "failure"
+      ]
+    ]
+  },
+  "QO": {
+    "event": "SIGNATURE_PAIR_USED",
+    "variants": [
+      [
+        "ready"
+      ]
+    ]
+  },
+  "QS": {
+    "event": "KEKS_LATE_WRITE_COMPLETION",
+    "variants": [
+      [
+        "awaiting",
+        "isExtraData",
+        "status"
+      ]
+    ]
+  },
+  "QT": {
+    "event": "KEKS_ROUND_RETRY",
+    "variants": [
+      [
+        "linkTries",
+        "pacing",
+        "statusAndRound"
+      ],
+      [
+        "note=\"stop\"",
+        "linkTries"
+      ]
+    ]
+  },
+  "QX": {
+    "event": "FAST_MATH_CHECK",
+    "variants": [
+      [
+        "match",
+        "genericMs",
+        "fourFastMs",
+        "inverseMs"
+      ]
+    ]
+  },
   "RK": {
     "event": "KEKS_ROUND_PACE",
     "variants": [
@@ -1040,6 +1180,10 @@
       [
         "reason=\"no-pairing-code\"",
         "trigger"
+      ],
+      [
+        "reason=\"auth-stop\"",
+        "rejects"
       ]
     ]
   },

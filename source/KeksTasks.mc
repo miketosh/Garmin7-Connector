@@ -8,7 +8,7 @@ using Toybox.System;
 // doneCallback.invoke(action, task) reports each finished task; it may
 // enqueue more work or cancel the runner.
 class KeksMathRunner {
-    static const WALL_MS = 150;
+    static const WALL_MS = 250;
 
     var clockKey;
     var holdWhile;
@@ -52,7 +52,9 @@ class KeksMathRunner {
     static const WATCHDOG_240K_PARTS = [
         "006-B3990-00", "006-B3991-00",
         "006-B3943-00", "006-B3944-00", "006-B4312-00", "006-B4313-00",
-        "006-B4314-00", "006-B4542-00", "006-B4556-00"
+        "006-B4314-00", "006-B4542-00", "006-B4556-00",
+        // fenix 7: "watchdogCount" is 240000 in its SDK 9.2.0 device profile.
+        "006-B3906-00"
     ];
 
     static function tickBudget() {
@@ -304,6 +306,9 @@ class KeksRound3PacketTask extends KeksTask {
     var m4;
     var jac;
     var twoY;
+    var twoY4;
+    var zy;
+    var inv2y4;
     var zInv;
     var inv2Y;
     var g3;
@@ -350,14 +355,19 @@ class KeksRound3PacketTask extends KeksTask {
             if (jac == null) { fail("generator-degenerate"); return; }
             stage = 4;
         } else if (stage == 4) {
+            // The same inversion also gives 1/(2*y(X4)), needed for the shared key.
+            twoY4 = KeksP256.pAdd(m4[1], m4[1]);
             twoY = KeksP256.pAdd(jac[1], jac[1]);
-            inverse = new KeksInverse(KeksP256.fromMontP(KeksP256.pMul(jac[2], twoY)), KeksP256.FIELD_P);
+            zy = KeksP256.pMul(jac[2], twoY);
+            inverse = new KeksInverse(KeksP256.fromMontP(KeksP256.pMul(zy, twoY4)), KeksP256.FIELD_P);
             stage = 5;
         } else if (stage == 5) {
             var invM = inverseMont();
             if (invM == null) { fail("inverse"); return; }
-            zInv = KeksP256.pMul(invM, twoY);
-            inv2Y = KeksP256.pMul(invM, jac[2]);
+            inv2y4 = KeksP256.pMul(invM, zy);
+            var invZY = KeksP256.pMul(invM, twoY4);
+            zInv = KeksP256.pMul(invZY, twoY);
+            inv2Y = KeksP256.pMul(invZY, jac[2]);
             stage = 6;
         } else if (stage == 6) {
             var zi2 = KeksP256.pMul(zInv, zInv);
@@ -630,5 +640,152 @@ class KeksSignTask extends KeksTask {
             KeksP256.writeBE(s, signature, 32);
             finish(signature);
         }
+    }
+}
+
+// ---- Short path to the shared key, and signature prepared in advance --------------------------
+// The sensor drops the link after about 3.2 s without data, so only the necessary is computed.
+
+// T = x'*X4, needed for the shared key. Reuses m4 and 1/(2*y(X4)) already computed for round 3.
+// The result is the task itself (field t).
+class KeksSharedPrepTask extends KeksTask {
+    var x4Point;
+    var m4;
+    var inv2y4;
+    var xp;
+    var xp1;
+    var tx;
+    var tsx;
+    var t;
+
+    function initialize(sensorX4, round3) {
+        KeksTask.initialize();
+        x4Point = sensorX4;
+        m4 = round3.m4;
+        inv2y4 = round3.inv2y4;
+        xp = round3.xp;
+        xp1 = round3.xp1;
+    }
+
+    function runStage() {
+        if (stage == 0) {
+            tx = KeksP256.nativeEcdhX(xp, x4Point);
+            stage = 1;
+        } else if (stage == 1) {
+            tsx = KeksP256.nativeEcdhX(xp1, x4Point);
+            stage = 2;
+        } else {
+            var ty = KeksP256.recoverY(m4, KeksP256.pMul(m4[1], m4[1]), inv2y4, tx, tsx);
+            if (ty == null) { fail("recover-t"); return; }
+            t = [tx, ty];
+            finish(self);
+        }
+    }
+}
+
+// key = SHA-256(x(x2 * (B - T)))[0..16]. The sensor's round 3 proof is not verified here: with a wrong
+// key the 02/03 exchange fails (auth-challenge-proof-mismatch) before 04 is sent.
+class KeksSharedKeyTask extends KeksTask {
+    var b;
+    var prep;
+    var x2;
+    var base;
+
+    function initialize(packet, prepTask, ourX2) {
+        KeksTask.initialize();
+        b = packet[1];
+        prep = prepTask;
+        x2 = ourX2;
+    }
+
+    function runStage() {
+        if (stage == 0) {
+            if (!KeksP256.isOnCurve(b)) { fail("public-not-on-curve"); return; }
+            stage = 1;
+        } else if (stage == 1) {
+            base = KeksP256.addAffine(KeksP256.toMontPoint(b),
+                KeksP256.toMontPoint(KeksP256.negate(prep.t)));
+            if (base == null) { fail("shared-base-degenerate"); return; }
+            inverse = new KeksInverse(KeksP256.fromMontP(base[2]), KeksP256.FIELD_P);
+            stage = 2;
+        } else if (stage == 2) {
+            var invM = inverseMont();
+            if (invM == null) { fail("inverse"); return; }
+            var zi2 = KeksP256.pMul(invM, invM);
+            base = [KeksP256.fromMontP(KeksP256.pMul(base[0], zi2)),
+                KeksP256.fromMontP(KeksP256.pMul(base[1], KeksP256.pMul(zi2, invM)))];
+            stage = 3;
+        } else {
+            var kx = KeksP256.nativeEcdhX(x2, base);
+            if (kx == null) { fail("shared-point"); return; }
+            var hash = new Cryptography.Hash({ :algorithm => Cryptography.HASH_SHA256 });
+            hash.update(KeksP256.toBytesBE(kx));
+            var digest = hash.digest();
+            var key = new [16]b;
+            for (var i = 0; i < 16; i += 1) { key[i] = digest[i]; }
+            finish(key);
+        }
+    }
+}
+
+// The slow part of an ECDSA signature (random k, r = x(k*G), 1/k), done before connecting.
+// Risultato: [r, 1/k]. Ogni coppia si usa UNA volta sola. fixedNonce solo per l'autocontrollo.
+class KeksNonceTask extends KeksTask {
+    var fixedNonce;
+    var k;
+    var r;
+    var attempts = 0;
+
+    function initialize(nonce) {
+        KeksTask.initialize();
+        fixedNonce = nonce;
+    }
+
+    function runStage() {
+        if (stage == 0) {
+            attempts += 1;
+            if (attempts > 8) { fail("retries"); return; }
+            k = fixedNonce != null ? fixedNonce : KeksP256.randomScalar();
+            var noncePoint = KeksP256.nativeBaseMultiply(k);
+            if (noncePoint == null) { fail("nonce"); return; }
+            r = KeksP256.reduceQ(KeksP256.copy(noncePoint[0]));
+            if (KeksP256.isZero(r)) { return; }
+            inverse = new KeksInverse(k, KeksP256.ORDER_Q);
+            stage = 1;
+        } else {
+            var kInv = inverse.result;
+            inverse = null;
+            k = null;
+            if (kInv == null) { fail("inverse"); return; }
+            finish([r, kInv]);
+        }
+    }
+}
+
+// s = 1/k * (z + r*d) mod q with the prepared pair. Result: r||s (64 bytes).
+class KeksNonceSignTask extends KeksTask {
+    var d;
+    var message;
+    var nonce;
+
+    function initialize(privateScalar, messageBytes, readyNonce) {
+        KeksTask.initialize();
+        d = privateScalar;
+        message = messageBytes;
+        nonce = readyNonce;
+    }
+
+    function runStage() {
+        if (!KeksP256.isNativeScalar(d) || message == null || nonce == null) { fail("key"); return; }
+        var hash = new Cryptography.Hash({ :algorithm => Cryptography.HASH_SHA256 });
+        hash.update(message);
+        var z = KeksP256.reduceQ(KeksP256.fromBytesBE(hash.digest(), 0, 32));
+        var s = KeksP256.mulModQ(nonce[1],
+            KeksP256.addMod(z, KeksP256.mulModQ(nonce[0], d), KeksP256.ORDER_Q));
+        if (KeksP256.isZero(s)) { fail("zero"); return; }
+        var signature = new [64]b;
+        KeksP256.writeBE(nonce[0], signature, 0);
+        KeksP256.writeBE(s, signature, 32);
+        finish(signature);
     }
 }

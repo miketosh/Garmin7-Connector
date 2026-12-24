@@ -44,7 +44,9 @@ class KeksWriteSchedulerTests(unittest.TestCase):
         self.assertIn("awaiting = 4;", keep)
         self.assertIn("ScoutView.keksWriteScheduler.onKeepAliveRead(status);", APP)
         timeout = method("function onCallbackTimeout()", "function isSendingPayload()")
-        self.assertLess(timeout.index("if (awaiting == 4) {"), timeout.index("keepAliveBroken = true;"))
+        # A pacing read without an answer costs one gap; it no longer turns the pacing off.
+        read_timeout = timeout[timeout.index("        if (awaiting == 4) {"):]
+        self.assertLess(read_timeout.index("awaiting = 0;"), read_timeout.index("scheduleAfterChunk();"))
         self.assertIn('return queueKeksPaced(packet, [0x0A,0x01]b, "ROUND1");', APP)
         self.assertIn('return queueKeksPaced(packet, [0x0A,0x02]b, "ROUND2");', APP)
 
@@ -67,7 +69,7 @@ class KeksWriteSchedulerTests(unittest.TestCase):
         self.assertIn("offset -= chunkSize;", timeout)
         resent = timeout.index("chunkResent = true;")
         self.assertLess(resent, timeout.index("send();", resent))
-        self.assertIn("chunkResent = false;", method("function onWriteComplete(status)", "function onSensorResponse()"))
+        self.assertIn("chunkResent = false;", method("function onWriteComplete(status, isExtra)", "function onSensorResponse()"))
         self.assertIn("static const CHUNK_RESPONSE_FAST_MS = 1000;", SOURCE)
         self.assertIn("(lastAckMs < FAST_ACK_MS ? CHUNK_RESPONSE_FAST_MS : CHUNK_RESPONSE_MS)", SOURCE)
         self.assertIn('if (source.equals("ack")) { lastAckMs = System.getTimer() - commandSentMs; }', SOURCE)
@@ -77,7 +79,7 @@ class KeksWriteSchedulerTests(unittest.TestCase):
                       method("function onCharacteristicChanged(", "function onDescriptorWrite("))
         self.assertIn("ScoutView.keksWriteScheduler.noteLink();",
                       method("function onDescriptorWrite(", "function onCharacteristicWrite("))
-        self.assertIn("noteLink();", method("function onWriteComplete(status)", "function onSensorResponse()"))
+        self.assertIn("noteLink();", method("function onWriteComplete(status, isExtra)", "function onSensorResponse()"))
         self.assertIn("commandGapMs = commandSentMs - lastLinkMs;", SOURCE)
         self.assertIn('":" + commandGapMs', method("function completeCommand(source)", "function onCallbackTimeout()"))
 

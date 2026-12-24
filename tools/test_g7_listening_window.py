@@ -44,7 +44,9 @@ class SensorWindowTests(unittest.TestCase):
         self.assertNotIn('ScoutLog.println("K1" + freshKeksState', APP)
 
     def test_round3_waits_for_the_shared_key(self):
-        self.assertIn("if (packet == null || (n == 3 && freshKeksSharedKey == null)) {", APP)
+        # Round 3 starts at once, but its last chunk and the command wait for the shared key.
+        self.assertIn('if (purpose.equals("AUTH_REQUEST")) { return freshKeksSharedKey == null; }', APP)
+        self.assertIn("if (offset > 0 && (offset < packet.size() || command != null) && !stallPassed &&", APP)
         finish = APP.split('} else if (action.equals("ROUND3_FINISH")) {', 1)[1].split("} else if", 1)[0]
         self.assertIn("if (keksPendingSend == 3) { sendLocalRound(3); }", finish)
 

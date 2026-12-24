@@ -64,7 +64,7 @@ Each compact record is `<milliseconds since previous line><two-character code><v
 | `K5` | `KEKS_CHALLENGE_RESPONSE_EXCEPTION` | error |
 | `K6` | `KEKS_CHALLENGE_RESPONSE_ABORT` | reason="write-queue-full" |
 | `K7` | `KEKS_CHALLENGE_ENCRYPT_FAILED` | (none) |
-| `K8` | `KEKS_BOND_WAIT` | indicationBytes, authenticated |
+| `K8` | `KEKS_BOND_WAIT` | indicationBytes, authenticated<br>indicationBytes, authenticated, opcode |
 | `K9` | `KEKS_BOND_TRIGGER_WAIT` | bytes |
 | `KA` | `KEKS_ABORT` | reason="extra-cccd-write-failed", status<br>reason, state, rxBytes, connectMs |
 | `KB` | `KEKS_FRESH_BEGIN` | code, slot, chunksWithResponse, settleMode |
@@ -112,9 +112,21 @@ Each compact record is `<milliseconds since previous line><two-character code><v
 | `PT` | `GATT_PROFILE_REGISTER_TIMEOUT` | count, expected="2", targetQueued |
 | `PX` | `GATT_PROFILE_REGISTER_EXCEPTION` | error |
 | `PZ` | `GATT_PROFILE_LATE_CALLBACK` | uuid, status, ignored="true", reason |
+| `QA` | `KEKS_AUTH_REJECTED` | count |
+| `QB` | `KEKS_BOND_SIGNAL` | bytes, writes07 |
+| `QE` | `KEKS_CERT_EARLY_BYTES` | which, earlyAndTotal |
+| `QG` | `KEKS_CHUNK_PACING` | modeAndGap, callbackMs, readMs, stalls<br>modeAndGap, callbackMs, readMs |
+| `QJ` | `KEKS_ROUND_ACK_TIMING` | status, sinceFrameMs, sinceCommandMs<br>note="late", round, state |
+| `QK` | `KEKS_PACING_ACCEPTED` | pacing, linkTries |
+| `QM` | `KEKS_AUTH_STATUS_MISSING` | note="05-missing"<br>note="05-lost-but-accepted"<br>note="05-late", status, bond |
+| `QN` | `SIGNATURE_PAIR_READY` | ok, elapsedMs, failure |
+| `QO` | `SIGNATURE_PAIR_USED` | ready |
+| `QS` | `KEKS_LATE_WRITE_COMPLETION` | awaiting, isExtraData, status |
+| `QT` | `KEKS_ROUND_RETRY` | linkTries, pacing, statusAndRound<br>note="stop", linkTries |
+| `QX` | `FAST_MATH_CHECK` | match, genericMs, fourFastMs, inverseMs |
 | `RK` | `KEKS_ROUND_PACE` | purpose, keepAliveReads, maxReadMs, chainBroken, commandSinceFrameMs |
 | `RP` | `KEKS_PREPARE` | stage, reason, elapsedMs |
-| `SA` | `SS_ABORT` | reason="already-connected"<br>reason="no-pairing-code", trigger |
+| `SA` | `SS_ABORT` | reason="already-connected"<br>reason="no-pairing-code", trigger<br>reason="auth-stop", rejects |
 | `SB` | `SCAN_ABORT` | reason="sensor-reported-terminal-state", state |
 | `SC` | `BLE scan` | state, status |
 | `SE` | `SCAN_G7_SEEN` | name, rssi, hits, matchedBy, dexcomService, advertisement<br>name, rssi, advertisement |

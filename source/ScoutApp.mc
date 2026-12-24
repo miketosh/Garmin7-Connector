@@ -1,5 +1,4 @@
 using Toybox.Application;
-using Toybox.Attention;
 using Toybox.BluetoothLowEnergy as Ble;
 using Toybox.Cryptography;
 using Toybox.Graphics;
@@ -8,6 +7,7 @@ using Toybox.Math;
 using Toybox.StringUtil;
 using Toybox.System;
 using Toybox.Time;
+using Toybox.Time.Gregorian;
 using Toybox.Timer;
 using Toybox.WatchUi;
 
@@ -36,29 +36,6 @@ class ScoutApp extends Application.AppBase {
     }
 }
 
-class ScoutBacklightController {
-    var deadline;
-
-    function initialize() {
-        deadline = 0;
-    }
-
-    function light() {
-        deadline = System.getTimer() + 10000;
-        if (!ScoutClock.get().isScheduled("backlight")) { tick(); }
-    }
-
-    function tick() {
-        if (System.getTimer() - deadline >= 0) { return; }
-        try {
-            Attention.backlight(true);
-            ScoutClock.get().schedule("backlight", 1000, method(:tick));
-        } catch (exception) {
-            ScoutLog.println("BL" + exception);
-        }
-    }
-}
-
 class ScoutInputDelegate extends WatchUi.InputDelegate {
     function initialize() {
         InputDelegate.initialize();
@@ -66,11 +43,18 @@ class ScoutInputDelegate extends WatchUi.InputDelegate {
 
     function onKey(keyEvent) {
         if (keyEvent.getKey() == WatchUi.KEY_ENTER) {
-            ScoutView.lightBacklight();
             if (ScoutView.dashboardShown) { ScoutScreens.pushMenu(); }
             return true;
         }
+        if (keyEvent.getKey() == WatchUi.KEY_DOWN || keyEvent.getKey() == WatchUi.KEY_UP) {
+            return ScoutView.turnPage();
+        }
         return false;
+    }
+
+    function onSwipe(swipeEvent) {
+        var direction = swipeEvent.getDirection();
+        return (direction == WatchUi.SWIPE_UP || direction == WatchUi.SWIPE_DOWN) && ScoutView.turnPage();
     }
 }
 
@@ -258,7 +242,6 @@ class ScoutBleDelegate extends Ble.BleDelegate {
         var name = connectedDevice.getName();
         ScoutLog.println("LS");
         if (isConnectedState) {
-            ScoutView.lightBacklight();
         } else if (state == Ble.CONNECTION_STATE_DISCONNECTED) {
             ScoutView.onSavedAuthLinkLost();
             ScoutView.onLinkLost();
@@ -287,13 +270,13 @@ class ScoutBleDelegate extends Ble.BleDelegate {
         ScoutView.keksWriteScheduler.noteLink();
         var uuid = characteristic.getUuid();
         var isAuth = ScoutView.UUID_AUTH.equals(uuid);
+        if (isAuth) { ScoutKeksWriteScheduler.lastAuthIndMs = System.getTimer(); }
         if (ScoutView.isFreshKeksActive() && (isAuth || ScoutView.UUID_EXTRA.equals(uuid))) {
             ScoutView.keksWriteScheduler.onSensorResponse();
         }
         if (isAuth && ScoutView.isFreshKeksActive()) {
             ScoutView.handleFreshKeksAuthMessage(value);
             if (ScoutView.keksRoundReceiving()) { return; }
-            ScoutView.lightBacklight();
             WatchUi.requestUpdate();
             return;
         }
@@ -335,8 +318,10 @@ class ScoutBleDelegate extends Ble.BleDelegate {
                     ScoutView.beginSavedKeyCertificates();
                 } else if (bondedByte == 3) {
                     ScoutView.scanStatus = "AUTH REFRESH";
+                    ScoutView.noteAuthRejected();
                 } else {
                     ScoutView.scanStatus = "NEED AUTH";
+                    ScoutView.noteAuthRejected();
                 }
             } else {
                 ScoutView.scanStatus = "AUTH OP " + authOpcode;
@@ -354,7 +339,6 @@ class ScoutBleDelegate extends Ble.BleDelegate {
             }
         }
         if (ScoutView.isFreshKeksActive() && ScoutView.UUID_EXTRA.equals(uuid)) { return; }
-        ScoutView.lightBacklight();
         WatchUi.requestUpdate();
     }
 
@@ -397,7 +381,6 @@ class ScoutBleDelegate extends Ble.BleDelegate {
             }
         }
         ScoutLog.println("WR" + ScoutView.shortUuid(uuid) + ":" + status);
-        ScoutView.lightBacklight();
     }
 
     function onDescriptorRead(descriptor, status, value) {
@@ -408,7 +391,7 @@ class ScoutBleDelegate extends Ble.BleDelegate {
         if (status != Ble.STATUS_SUCCESS) {
             ScoutLog.println("GW" + characteristic.getUuid() + ":" + status);
         }
-        ScoutView.keksWriteScheduler.onWriteComplete(status);
+        ScoutView.keksWriteScheduler.onWriteComplete(status, ScoutView.UUID_EXTRA.equals(characteristic.getUuid()));
     }
 
     function onCharacteristicRead(characteristic, status, value) {
@@ -423,7 +406,8 @@ class ScoutBleDelegate extends Ble.BleDelegate {
             ScoutLog.println("BQ" + exception);
         }
         ScoutLog.println("EN" + status + ":" + connectedDevice.isConnected() + ":" + bonded + ":BLE_LINK_SECURITY_NOT_G7_APP_AUTH");
-        if (status == Ble.STATUS_SUCCESS && bonded &&
+        // Successful encryption is enough: isBonded() may be updated slightly later.
+        if (status == Ble.STATUS_SUCCESS &&
             ScoutView.freshKeksState.equals("WAIT_BLE_BOND") && ScoutView.g7Authenticated) {
             ScoutView.g7Bonded = true;
             ScoutView.finishFreshKeks("ble-bond-confirmed");
@@ -467,12 +451,27 @@ class ScoutKeksWriteScheduler {
     static const CHUNK_CALLBACK_MS = 1000;
     static var chunksWithResponse = false;
     static var chunkResponseRefused = false;
+    // A single missing 20-byte chunk makes the sensor answer 0A 03 00. From a PC, a real G7 accepted a
+    // round packet built by the watch, with chunks up to 400 ms apart, so the watch was losing chunks
+    // that were issued too close together. Between two chunks:
+    // PACE_READ = read the CCCD (the answer comes back only after the chunk has left),
+    // PACE_GAP = wait paceGapMs.
+    static const PACE_NONE = 0;
+    static const PACE_READ = 1;
+    static const PACE_GAP = 2;
+    static var paceMode = 1;
+    static var paceGapMs = 0;
+    static var paceLead = false;
+    var flushDue = false;
+    var cbTimes = "";
+    var flTimes = "";
     static var keksAttempts = 0;
     static var settleMode = 0;
     static const SETTLE_MS = 50;
-    static var paceRounds = true;
+    // No 840 ms pause between the first chunk and the others; see the pacing modes above.
+    static var paceRounds = false;
     static const PACE_AFTER_SENSOR_MS = 840;
-    static const KEEPALIVE_TIMEOUT_MS = 300;
+    static const KEEPALIVE_TIMEOUT_MS = 600;
     static const PING_TIMEOUT_MS = 4000;
     static const CHUNK_RESPONSE_MS = 8000;
     static const CHUNK_RESPONSE_FAST_MS = 1000;
@@ -504,6 +503,28 @@ class ScoutKeksWriteScheduler {
     var keepAliveMaxMs = 0;
     var keepAliveBroken = false;
     var keepAliveSentMs = 0;
+    // Dummy CCCD reads while the watch is computing, so the peripheral latency does not delay the
+    // next exchange.
+    static const WARM_TIMEOUT_MS = 400;
+    var warmBusy = false;
+    var warmSentMs = 0;
+    var warmReads = 0;
+    // The sensor drops the link after about 3.2 s without a chunk on 3538 (reads do not count), but
+    // it waits as long as chunks keep coming. Measured from a PC on a real G7: 8 chunks 1.5, 2.5 or
+    // 2.9 s apart (10-20 s in total) were accepted, 3.3 s apart was disconnected. So while the watch
+    // is still computing the next packet, the current one is sent one chunk every STALL_MS.
+    static const STALL_MS = 1600;
+    static const STALL_READ_MS = 700;
+    var stalling = false;
+    var stallPassed = false;
+    var stalls = 0;
+    var stallReadMaxMs = 0;
+    // 04 used to be written from inside the callback of the 03 indication (~26 ms later) and 05 never
+    // arrived, while from a PC a real G7 answers 05 even to a wrong 04. Hypothesis: the sensor cannot
+    // send a new indication until the previous one is confirmed. A command is therefore written at
+    // least AUTH_GAP_MS after the last indication on 3535.
+    static const AUTH_GAP_MS = 250;
+    static var lastAuthIndMs = -100000;
 
     function initialize() {
         pending = [];
@@ -545,11 +566,64 @@ class ScoutKeksWriteScheduler {
         keepAliveReads = 0;
         keepAliveMaxMs = 0;
         keepAliveBroken = false;
+        warmBusy = false;
+        stalling = false;
+        stallPassed = false;
+    }
+
+    function scheduleStall() {
+        var left = STALL_MS - (System.getTimer() - chunkSentMs);
+        var wait = left < STALL_READ_MS ? left : STALL_READ_MS;
+        ScoutClock.get().schedule("keksWrite", wait > 0 ? wait : 1, method(:onStallTick));
+    }
+
+    // While stalling: a dummy read every STALL_READ_MS, and the math runner is free to work.
+    function onStallTick() {
+        if (!active || !stalling || awaiting != 0) { return; }
+        if (!ScoutView.stallWanted(purpose) || System.getTimer() - chunkSentMs >= STALL_MS) {
+            stalling = false;
+            stallPassed = true;
+            scheduleAfterChunk();
+            return;
+        }
+        var cccd = ScoutView.extraCccd();
+        if (cccd != null) {
+            var asked = false;
+            try { cccd.requestRead(); asked = true; } catch (exception) { asked = false; }
+            if (asked) {
+                awaiting = 4;
+                keepAliveSentMs = System.getTimer();
+                ScoutClock.get().schedule("keksWrite", KEEPALIVE_TIMEOUT_MS, method(:onCallbackTimeout));
+                return;
+            }
+        }
+        scheduleStall();
+    }
+
+    // The awaited computation is done: resume at once instead of waiting for the pause to end.
+    function releaseStall() {
+        if (active && stalling && awaiting == 0 && !ScoutView.stallWanted(purpose)) {
+            ScoutClock.get().cancel("keksWrite");
+            onStallTick();
+        }
+    }
+
+    function warm() {
+        if (active || !ScoutView.warmWanted()) { return; }
+        if (warmBusy && System.getTimer() - warmSentMs < WARM_TIMEOUT_MS) { return; }
+        warmBusy = false;
+        var cccd = ScoutView.extraCccd();
+        if (cccd == null) { return; }
+        try { cccd.requestRead(); } catch (exception) { return; }
+        warmBusy = true;
+        warmSentMs = System.getTimer();
+        warmReads += 1;
     }
 
     function startNext() {
         if (pending.size() == 0) {
             active = false;
+            warm();
             return;
         }
         var next = pending[0];
@@ -568,7 +642,19 @@ class ScoutKeksWriteScheduler {
         keepAliveReads = 0;
         keepAliveMaxMs = 0;
         keepAliveBroken = false;
+        flushDue = false;
+        cbTimes = "";
+        flTimes = "";
+        stalling = false;
+        stallPassed = false;
+        stalls = 0;
+        stallReadMaxMs = 0;
         active = true;
+        if (paceLead && packet != null && !warmBusy) {
+            flushDue = true;
+            scheduleAfterChunk();
+            return;
+        }
         send();
     }
 
@@ -581,6 +667,13 @@ class ScoutKeksWriteScheduler {
         if (ScoutView.device == null || !ScoutView.device.isConnected()) {
             fail("link-lost");
             return;
+        }
+        if (warmBusy) {
+            if (System.getTimer() - warmSentMs < WARM_TIMEOUT_MS) {
+                ScoutClock.get().schedule("keksWrite", 50, method(:send));
+                return;
+            }
+            warmBusy = false;
         }
         var isChunk = packet != null && offset < packet.size();
         if (!isChunk && command == null) {
@@ -600,12 +693,18 @@ class ScoutKeksWriteScheduler {
                     { :writeType => chunksWithResponse ? Ble.WRITE_TYPE_WITH_RESPONSE : Ble.WRITE_TYPE_DEFAULT });
                 offset += size;
                 chunkSize = size;
+                stallPassed = false;
                 chunkSentMs = System.getTimer();
                 awaiting = 1;
                 ScoutClock.get().schedule("keksWrite", !chunksWithResponse ? CHUNK_CALLBACK_MS :
                     (lastAckMs < FAST_ACK_MS ? CHUNK_RESPONSE_FAST_MS : CHUNK_RESPONSE_MS),
                     method(:onCallbackTimeout));
             } else {
+                var sinceInd = System.getTimer() - lastAuthIndMs;
+                if (sinceInd >= 0 && sinceInd < AUTH_GAP_MS) {
+                    ScoutClock.get().schedule("keksWrite", AUTH_GAP_MS - sinceInd, method(:send));
+                    return;
+                }
                 characteristic.requestWrite(command, { :writeType => Ble.WRITE_TYPE_WITH_RESPONSE });
                 awaiting = 2;
                 commandSentMs = System.getTimer();
@@ -622,9 +721,14 @@ class ScoutKeksWriteScheduler {
         }
     }
 
-    function onWriteComplete(status) {
+    function onWriteComplete(status, isExtra) {
         noteLink();
         if (!active || awaiting == 0) { return; }
+        // Late completion of another write: it must not advance this one.
+        if (awaiting > 2 || (awaiting == 1) != isExtra) {
+            ScoutLog.println("QS" + awaiting + ":" + isExtra + ":" + status);
+            return;
+        }
         ScoutClock.get().cancel("keksWrite");
         var wasCommand = awaiting == 2;
         awaiting = 0;
@@ -649,6 +753,8 @@ class ScoutKeksWriteScheduler {
             ScoutLog.println("KD" + ((offset - chunkSize) / 20) + ":" + (System.getTimer() - chunkSentMs));
         }
         chunkResent = false;
+        cbTimes += "," + (System.getTimer() - chunkSentMs);
+        flushDue = true;
         scheduleAfterChunk();
     }
 
@@ -706,14 +812,15 @@ class ScoutKeksWriteScheduler {
         var cccd = ScoutView.extraCccd();
         if (cccd == null) {
             keepAliveBroken = true;
-            send();
+            flushDue = true; // no read possible: timed gap instead, never back to back
+            scheduleAfterChunk();
             return;
         }
         try {
             cccd.requestRead();
         } catch (exception) {
-            keepAliveBroken = true;
-            send();
+            flTimes += ",E";
+            ScoutClock.get().schedule("keksWrite", 100, method(:scheduleAfterChunk));
             return;
         }
         awaiting = 4;
@@ -723,21 +830,43 @@ class ScoutKeksWriteScheduler {
 
     function onKeepAliveRead(status) {
         noteLink();
+        if (warmBusy) {
+            warmBusy = false;
+            if (active && awaiting == 0) {
+                ScoutClock.get().cancel("keksWrite");
+                send();
+            } else if (!active) {
+                warm();
+            }
+            return;
+        }
         if (!active || awaiting != 4) { return; }
         ScoutClock.get().cancel("keksWrite");
         awaiting = 0;
         var took = System.getTimer() - keepAliveSentMs;
+        if (stalling) {
+            if (took > stallReadMaxMs) { stallReadMaxMs = took; }
+            if (ScoutView.stallWanted(purpose)) { scheduleStall(); } else { onStallTick(); }
+            return;
+        }
         keepAliveReads += 1;
         if (took > keepAliveMaxMs) { keepAliveMaxMs = took; }
+        flTimes += "," + took;
         scheduleAfterChunk();
     }
 
     function onCallbackTimeout() {
         if (!active || awaiting == 0) { return; }
+        if (awaiting == 4 && stalling) {
+            awaiting = 0;
+            stallReadMaxMs = 9999;
+            scheduleStall();
+            return;
+        }
         if (awaiting == 4) {
             awaiting = 0;
-            keepAliveBroken = true;
-            send();
+            flTimes += ",T";
+            scheduleAfterChunk();
             return;
         }
         if (awaiting == 3) {
@@ -767,11 +896,30 @@ class ScoutKeksWriteScheduler {
     }
 
     function isSendingPayload() {
-        return active && packet != null &&
+        return active && !stalling && packet != null &&
             (awaiting == 1 || offset < packet.size() || (command != null && awaiting != 2));
     }
 
     function scheduleAfterChunk() {
+        if (!active || packet == null || awaiting != 0) { return; }
+        if (flushDue) {
+            flushDue = false;
+            if (paceMode == PACE_READ && !keepAliveBroken) {
+                keepAlive();
+                return;
+            }
+            if (paceMode != PACE_NONE) {
+                ScoutClock.get().schedule("keksWrite", paceGapMs > 0 ? paceGapMs : 100, method(:scheduleAfterChunk));
+                return;
+            }
+        }
+        if (offset > 0 && (offset < packet.size() || command != null) && !stallPassed &&
+            ScoutView.stallWanted(purpose)) {
+            stalling = true;
+            stalls += 1;
+            scheduleStall();
+            return;
+        }
         if (offset < packet.size()) {
             if (pacedUntilMs >= 0 && !keepAliveBroken && System.getTimer() < pacedUntilMs) {
                 keepAlive();
@@ -792,6 +940,8 @@ class ScoutKeksWriteScheduler {
                 ":" + chunkCallbacksMissed + ":" + busyRetries +
                 ":" + payloadMs + ":" + chunksWithResponse +
                 ":command");
+            ScoutLog.println("QG" + paceMode + "/" + paceGapMs + ":c" + cbTimes + ":r" + flTimes +
+                ":s" + stalls + "/" + stallReadMaxMs);
             if (frameMs >= 0) {
                 ScoutLog.println("RK" + label + ":" + keepAliveReads +
                     ":" + keepAliveMaxMs + ":" + keepAliveBroken +
@@ -807,6 +957,7 @@ class ScoutKeksWriteScheduler {
         ScoutLog.println("KP" + label + ":" + (packet == null ? 0 : packet.size()) +
             ":" + chunkCallbacksMissed + ":" + (System.getTimer() - payloadStartMs) +
             ":" + chunksWithResponse);
+        if (packet != null) { ScoutLog.println("QG" + paceMode + "/" + paceGapMs + ":c" + cbTimes + ":r" + flTimes); }
         packet = null;
         ScoutView.onKeksPayloadSent(label);
         startNext();
@@ -831,13 +982,22 @@ class ScoutKeksWatchdog {
     function onTimeout() { ScoutView.onFreshKeksTimeout(); }
 }
 
+// If 05 does not arrive after 04, go on with the certificate request.
+class ScoutNo05Timer {
+    function initialize() { }
+    function start(delayMs) { ScoutClock.get().schedule("no05", delayMs, method(:onTimeout)); }
+    function onTimeout() { ScoutView.continueWithout05(); }
+}
+
+class ScoutBondRetry {
+    function initialize() { }
+    function start(delayMs) { ScoutClock.get().schedule("bondRetry", delayMs, method(:onTimeout)); }
+    function onTimeout() { ScoutView.bondStep(); }
+}
+
 class ScoutView extends WatchUi.View {
     static var scanning = false;
-    static var backlightController = new ScoutBacklightController();
 
-    static function lightBacklight() {
-        backlightController.light();
-    }
     static var scanStatus = "ENTER: SCAN";
     static var deviceCount = 0;
     static var seenResults = [];
@@ -1058,6 +1218,14 @@ class ScoutView extends WatchUi.View {
             return;
         }
 
+        if (authStopped()) {
+            scanStatus = "AUTH STOPPED";
+            retryScanActive = false;
+            ScoutLog.println("SAauth-stop:" + authRejects);
+            WatchUi.requestUpdate();
+            return;
+        }
+
         if (scanning || connectionInFlight ||
             (device != null && device.isConnected())) {
             return;
@@ -1149,7 +1317,6 @@ class ScoutView extends WatchUi.View {
         missedWakes = 0;
         targetScanResult = scanResult;
         targetRssi = rssi;
-        lightBacklight();
         retryScanActive = false;
         awaitingConnect = true;
         scanStatus = "G7 FOUND";
@@ -1540,7 +1707,7 @@ class ScoutView extends WatchUi.View {
         extraDataCccdReady = false;
         authCccdReady = false;
         keksWriteScheduler.cancel();
-        if (!prepRunning) { mathRunner().cancel(); }
+        if (!prepRunning && !noncePending) { mathRunner().cancel(); }
         keksWatchdog.stop();
         freshKeksState = "OFF";
         clearFreshKeksSecrets();
@@ -1628,6 +1795,8 @@ class ScoutView extends WatchUi.View {
             ":" + (System.getTimer() - started) +
             ":" + KeksMathRunner.tickBudget() +
             ":" + System.getDeviceSettings().partNumber);
+        // QX<match>:<ms generic product>:<ms 4 unrolled products>:<ms inverse>
+        if (KeksP256.nativeReady) { ScoutLog.println("QX" + KeksP256.checkFast()); }
     }
 
     static const SLOT_RETRY_S = 24 * 3600;
@@ -1691,6 +1860,29 @@ class ScoutView extends WatchUi.View {
                 keksWriteScheduler.method(:isSendingPayload));
         }
         return keksMath;
+    }
+
+    // [r, 1/k] pair for one signature, prepared while waiting for the sensor and used only once.
+    static var preparedNonce = null;
+    static var noncePending = false;
+
+    static function ensureNonce() {
+        if (preparedNonce != null || noncePending || !KeksP256.nativeReady) { return; }
+        noncePending = true;
+        mathRunner().enqueue(new KeksNonceTask(null), "PREP_NONCE");
+    }
+
+    static function cancelMath() {
+        noncePending = false;
+        mathRunner().cancel();
+    }
+
+    // Round 2 is stretched until our round 3 is ready; round 3 until the shared key is ready.
+    static function stallWanted(purpose) {
+        if (!freshKeksActive) { return false; }
+        if (purpose.equals("ROUND2")) { return keksLocal3 == null; }
+        if (purpose.equals("AUTH_REQUEST")) { return freshKeksSharedKey == null; }
+        return false;
     }
 
     static function bytesEqual(a, b) {
@@ -1895,6 +2087,9 @@ class ScoutView extends WatchUi.View {
 
     static function prepareFreshKeks(reason) {
         var code = getConfiguredPairingCode();
+        if (!freshKeksActive && !prepRunning && ScoutCollector.isWatch() && savedKeyUsable()) {
+            ensureNonce();
+        }
         if (freshKeksActive || prepRunning || !ScoutCollector.isWatch() ||
             !isUsablePairingCode(code) || !isFourDigitPairingCode(code) ||
             savedKeyUsable() || !KeksP256.nativeReady || prepReadyFor(code)) {
@@ -1954,7 +2149,81 @@ class ScoutView extends WatchUi.View {
         if (beginWhenPrepared) {
             beginWhenPrepared = false;
             tryBeginConfiguredFreshKeks("prep-ready");
+        } else {
+            ensureNonce();
         }
+    }
+
+    // According to g7sim, 4 rejected authentications in a row silence the sensor for 10 minutes for
+    // every receiver, phone and pump included. So stop at the first one until the app is reopened,
+    // and never reuse a refused saved key.
+    static const MAX_AUTH_REJECTS = 1;
+    static var authRejects = 0;
+
+    static function noteAuthRejected() {
+        authRejects += 1;
+        ScoutLog.println("QA" + authRejects);
+        if (hasSavedAuthKey()) { refuseSavedKeyForWatch(); }
+    }
+
+    static function authStopped() { return authRejects >= MAX_AUTH_REJECTS; }
+
+    // Chunk pacing [mode, gap ms, also wait before the first chunk]. After a delivery error
+    // (0A <status> <round>) the exchange restarts from 0A 00 on the SAME link with the next pacing:
+    // a real G7 accepted this from a PC even after 6 delivery errors in a row.
+    static const CHUNK_PACES = [[1, 0, false], [1, 0, true], [2, 150, true], [2, 300, true], [2, 60, false]];
+    static const MAX_LINK_TRIES = 5;
+    static var paceIndex = 0;
+    static var linkTries = 0;
+
+    static function applyPace() {
+        var pace = CHUNK_PACES[paceIndex];
+        ScoutKeksWriteScheduler.paceMode = pace[0];
+        ScoutKeksWriteScheduler.paceGapMs = pace[1];
+        ScoutKeksWriteScheduler.paceLead = pace[2];
+    }
+
+    static function loadPace() {
+        var stored = null;
+        try { stored = Application.Storage.getValue("keksPace"); } catch (e) { stored = null; }
+        if (stored instanceof Lang.Number && stored >= 0 && stored < CHUNK_PACES.size()) { paceIndex = stored; }
+    }
+
+    static function retryRounds(status, round) {
+        paceIndex = (paceIndex + 1) % CHUNK_PACES.size();
+        if (linkTries >= MAX_LINK_TRIES || keksLocal1 == null || keksLocal2 == null ||
+            device == null || !device.isConnected()) {
+            ScoutLog.println("QTstop:" + linkTries);
+            return;
+        }
+        linkTries += 1;
+        applyPace();
+        ScoutLog.println("QT" + linkTries + ":" + paceIndex + ":" + status + "/" + round);
+        noteDebug("RETRY " + linkTries + " P" + paceIndex);
+        keksWatchdog.stop();
+        keksWriteScheduler.cancel();
+        cancelMath();
+        keksRxBuffer = null;
+        keksRxCount = 0;
+        keksDeferredAck = null;
+        keksRemote1 = null;
+        keksRemote2 = null;
+        keksRemote3 = null;
+        keksLocal3 = null;
+        keksPrepTask = null;
+        keksFinishStarted = false;
+        keksPendingSend = 0;
+        keksRoundRxFirstAtMs = -1;
+        keksRoundAckAtMs = -1;
+        freshKeksState = "WAIT_ROUND1";
+        scanStatus = "KEKS R1 n" + linkTries;
+        queueKeks(null, [0x0A,0x00]b, "START_ROUND1");
+    }
+
+    static function warmWanted() {
+        return freshKeksActive && device != null && device.isConnected() &&
+            !freshKeksState.equals("WAIT_ROUND1") && !freshKeksState.equals("WAIT_ROUND2") &&
+            keksMath != null && keksMath.isBusy();
     }
 
     static function beginFreshKeks(code) {
@@ -1996,12 +2265,18 @@ class ScoutView extends WatchUi.View {
         var prepAgeMs = System.getTimer() - prepStartedMs;
         clearPrep();
         authProbeWatchdog.stop();
+        continuedWithout05 = false;
         freshKeksActive = true;
         keksRoundRxFirstAtMs = -1;
         keksRoundAckAtMs = -1;
         freshKeksState = "WAIT_ROUND1";
         ScoutKeksWriteScheduler.chunksWithResponse = false;
         ScoutKeksWriteScheduler.settleMode = 0;
+        linkTries = 0;
+        if (ScoutKeksWriteScheduler.keksAttempts == 0) { loadPace(); }
+        applyPace();
+        keksWriteScheduler.warmReads = 0;
+        ensureNonce();
         queueKeks(null, [0x0A,0x00]b, "START_ROUND1");
         scanStatus = "KEKS R1";
         ScoutKeksWriteScheduler.keksAttempts += 1;
@@ -2043,7 +2318,47 @@ class ScoutView extends WatchUi.View {
             keksWatchdog.start(timeoutMs);
             ScoutLog.println("KW" + freshKeksState + ":" + timeoutMs +
                 ":" + purpose);
+            if (purpose.equals("BOND_REQUEST")) { bondStep(); }
+            if (purpose.equals("AUTH_CHALLENGE") && freshKeksState.equals("WAIT_AUTH_STATUS")) {
+                if (no05Timer == null) { no05Timer = new ScoutNo05Timer(); }
+                no05Timer.start(NO05_MS);
+            }
         }
+    }
+
+    // Seen three times on a fenix 7: 03 matches our key, 04 is acknowledged, 05 never arrives. If 05
+    // was only lost, the sensor is already authenticated and answers the certificate request (0B).
+    // No session command is involved.
+    static const NO05_MS = 900;
+    static var no05Timer = null;
+    static var continuedWithout05 = false;
+
+    static function continueWithout05() {
+        if (!freshKeksActive || !freshKeksState.equals("WAIT_AUTH_STATUS")) { return; }
+        ScoutLog.println("QM05-missing");
+        noteDebug("NO 05: CERT");
+        continuedWithout05 = true;
+        keksWatchdog.stop();
+        keksPassword = null;
+        keksX1 = null;
+        keksX2 = null;
+        queueCertificateRequest(0, freshKeksPartA);
+    }
+
+    static var bondTries = 0;
+    static var bondRetryTimer = null;
+
+    static function bondStep() {
+        if (!freshKeksActive || !freshKeksState.equals("WAIT_BLE_BOND")) { return; }
+        bondAttempted = false;
+        if (requestBond()) { return; }
+        bondTries += 1;
+        if (bondTries >= 5) {
+            abortFreshKeks("ble-bond-request-failed");
+            return;
+        }
+        if (bondRetryTimer == null) { bondRetryTimer = new ScoutBondRetry(); }
+        bondRetryTimer.start(200);
     }
 
     static function onWriteFailed(purpose, reason) {
@@ -2122,7 +2437,7 @@ class ScoutView extends WatchUi.View {
         if (prepRunning) { clearPrep(); }
         keksWatchdog.stop();
         keksWriteScheduler.cancel();
-        mathRunner().cancel();
+        cancelMath();
         freshKeksActive = false;
         freshKeksState = "ABORTED";
         clearFreshKeksSecrets();
@@ -2131,17 +2446,38 @@ class ScoutView extends WatchUi.View {
             ":" + abortedState + ":" + rxBytes +
             ":" + (System.getTimer() - connectedAtMs));
         lastAbortConnectMs = System.getTimer() - connectedAtMs;
+        if ((abortedState.equals("WAIT_AUTH_STATUS") || continuedWithout05) && !watchSlotFailed) { noteAuthRejected(); }
+        continuedWithout05 = false;
         var shortState = abortedState.find("WAIT_") == 0 ?
             abortedState.substring(5, abortedState.length()) : abortedState;
         if (shortState.length() > 10) { shortState = shortState.substring(0, 10); }
         noteDebug("ABORT " + shortState + " " + lastAbortConnectMs);
-        if (watchSlotFailed) { saveSlotPolicy("phone", "watch-slot-" + reason); }
+        if (watchSlotFailed) {
+            noteAuthRejected();
+            saveSlotPolicy("phone", "watch-slot-" + reason);
+        }
         WatchUi.requestUpdate();
     }
 
     static function finishFreshKeks(source) {
         keksWatchdog.stop();
-        mathRunner().cancel();
+        cancelMath();
+        var keyPersisted = persistSharedKey();
+        authRejects = 0;
+        if (g7DisplayType == 0x03) { saveSlotPolicy("watch", "accepted-" + source); }
+        freshKeksActive = false;
+        freshKeksState = "COMPLETE";
+        clearFreshKeksSecrets();
+        scanStatus = "AUTH OK";
+        ScoutLog.println("KO" + g7Authenticated +
+            ":" + g7Bonded + ":" + keyPersisted +
+            ":" + g7DisplayType + ":" + source);
+        noteDebug("KEKS OK slot" + g7DisplayType);
+        bindTargetDevice("pairing");
+        WatchUi.requestUpdate();
+    }
+
+    static function persistSharedKey() {
         var keyPersisted = false;
         if (freshKeksSharedKey != null && freshKeksSharedKey.size() == 16) {
             var keyText = bytesToHex(freshKeksSharedKey);
@@ -2157,17 +2493,7 @@ class ScoutView extends WatchUi.View {
                 }
             }
         }
-        if (g7DisplayType == 0x03) { saveSlotPolicy("watch", "accepted-" + source); }
-        freshKeksActive = false;
-        freshKeksState = "COMPLETE";
-        clearFreshKeksSecrets();
-        scanStatus = "AUTH OK";
-        ScoutLog.println("KO" + g7Authenticated +
-            ":" + g7Bonded + ":" + keyPersisted +
-            ":" + g7DisplayType + ":" + source);
-        noteDebug("KEKS OK slot" + g7DisplayType);
-        bindTargetDevice("pairing");
-        WatchUi.requestUpdate();
+        return keyPersisted;
     }
 
     static function appendRx(value) {
@@ -2178,8 +2504,24 @@ class ScoutView extends WatchUi.View {
         return value.size() - take;
     }
 
+    // The zero-knowledge proofs sent by the sensor are NOT verified, to keep the watch inside the
+    // sensor's ~3.2 s limit. A wrong key is still detected by the 02/03 exchange before 04 is sent,
+    // but this is weaker than full J-PAKE. Set to false to verify them.
+    static const SKIP_PEER_PROOFS = true;
+
+    static var earlyCert = null;
+
     static function handleFreshKeksExtraData(value) {
         if (value == null || value.size() == 0) { return; }
+
+        // In round 1 the sensor sends data BEFORE the acknowledgement. If it does the same with the
+        // certificate, keep the bytes received before the 0B header.
+        if (freshKeksState.equals("WAIT_CERT_A_HEADER") ||
+            freshKeksState.equals("WAIT_CERT_B_HEADER")) {
+            if (earlyCert == null) { earlyCert = []b; }
+            if (earlyCert.size() + value.size() <= 4096) { earlyCert.addAll(value); }
+            return;
+        }
 
         if (freshKeksState.equals("WAIT_REMOTE_CERT_A") ||
             freshKeksState.equals("WAIT_REMOTE_CERT_B")) {
@@ -2250,6 +2592,7 @@ class ScoutView extends WatchUi.View {
         request.add((length >> 24) & 0xFF);
         keksRxBuffer = null;
         keksRxCount = 0;
+        earlyCert = null;
         freshKeksState = which == 0 ? "WAIT_CERT_A_HEADER" : "WAIT_CERT_B_HEADER";
         scanStatus = which == 0 ? "KWAIT CERT-A" : "KWAIT CERT-B";
         queueKeks(null, request, which == 0 ? "CERT_QUERY_A" : "CERT_QUERY_B");
@@ -2279,7 +2622,11 @@ class ScoutView extends WatchUi.View {
         var runner = mathRunner();
         if (roundState.equals("WAIT_ROUND1")) {
             keksRemote1 = parsed;
-            runner.enqueue(new KeksVerifyRound12Task(parsed, keksServerParty()), "VERIFY_ROUND1");
+            if (SKIP_PEER_PROOFS) {
+                ScoutLog.println("ABverify-skipped:1");
+            } else {
+                runner.enqueue(new KeksVerifyRound12Task(parsed, keksServerParty()), "VERIFY_ROUND1");
+            }
         } else if (roundState.equals("WAIT_ROUND2")) {
             keksRemote2 = parsed;
             var v3 = KeksP256.randomScalar();
@@ -2289,11 +2636,16 @@ class ScoutView extends WatchUi.View {
             }
             runner.enqueue(new KeksRound3PacketTask(keksLocal1[1], keksRemote1[1], parsed[1],
                 keksX2, keksPassword, v3, keksClientParty()), "LOCAL_ROUND3");
-            runner.enqueue(new KeksVerifyRound12Task(parsed, keksServerParty()), "VERIFY_ROUND2");
+            if (SKIP_PEER_PROOFS) {
+                ScoutLog.println("ABverify-skipped:2");
+            } else {
+                runner.enqueue(new KeksVerifyRound12Task(parsed, keksServerParty()), "VERIFY_ROUND2");
+            }
         } else {
             keksRemote3 = parsed;
             maybeStartFinish();
             sendLocalRound(3);
+            keksWriteScheduler.warm();
         }
     }
 
@@ -2316,7 +2668,7 @@ class ScoutView extends WatchUi.View {
     static function sendLocalRound(n) {
         var packet = n == 1 ? (keksLocal1 == null ? null : keksLocal1[0]) :
             (n == 2 ? (keksLocal2 == null ? null : keksLocal2[0]) : keksLocal3);
-        if (packet == null || (n == 3 && freshKeksSharedKey == null)) {
+        if (packet == null) {
             keksPendingSend = n;
             freshKeksState = "SEND_ROUND" + n;
             scanStatus = "KEKS CALC";
@@ -2360,13 +2712,18 @@ class ScoutView extends WatchUi.View {
             return;
         }
         keksFinishStarted = true;
-        mathRunner().enqueue(new KeksRound3FinishTask(keksRemote3, keksPrepTask, keksX2, keksServerParty()),
-            "ROUND3_FINISH");
+        mathRunner().enqueue(new KeksSharedKeyTask(keksRemote3, keksPrepTask, keksX2), "ROUND3_FINISH");
     }
 
     static function onKeksMathComplete(action, task) {
         if (action.equals("PREP_ROUND1") || action.equals("PREP_ROUND2")) {
             onPrepMathComplete(action, task);
+            return;
+        }
+        if (action.equals("PREP_NONCE")) {
+            noncePending = false;
+            preparedNonce = task.result;
+            ScoutLog.println("QN" + (preparedNonce != null) + ":" + mathRunner().taskElapsedMs() + ":" + task.failure);
             return;
         }
         if (!freshKeksActive) { return; }
@@ -2393,10 +2750,10 @@ class ScoutView extends WatchUi.View {
             if (keksPendingSend == 2) { sendLocalRound(2); }
         } else if (action.equals("LOCAL_ROUND3")) {
             keksLocal3 = task.result;
-            keksPrepTask = new KeksRound3PrepTask(keksLocal1[1], keksLocal2[1],
-                keksRemote1[1], keksRemote2[1], task.xp, task.xp1);
+            keksPrepTask = new KeksSharedPrepTask(keksRemote2[1], task);
             runner.enqueue(keksPrepTask, "ROUND3_PREP");
             if (keksPendingSend == 3) { sendLocalRound(3); }
+            keksWriteScheduler.releaseStall();
         } else if (action.equals("ROUND3_PREP")) {
             maybeStartFinish();
         } else if (action.equals("ROUND3_FINISH")) {
@@ -2407,6 +2764,7 @@ class ScoutView extends WatchUi.View {
                 processAuthReply(reply);
             }
             if (keksPendingSend == 3) { sendLocalRound(3); }
+            keksWriteScheduler.releaseStall();
         } else if (action.equals("SIGN_CHALLENGE")) {
             freshKeksState = "WAIT_POST_CHALLENGE";
             scanStatus = "KEKS SIGN-s";
@@ -2473,6 +2831,11 @@ class ScoutView extends WatchUi.View {
             var matched = value.size() == 3 && ackStatus == 0 && ackRound == expectedRound;
             if (matched) {
                 if (freshKeksState.equals("WAIT_ROUND1")) { keksRoundAckAtMs = System.getTimer(); }
+                if (freshKeksState.equals("WAIT_ROUND2")) {
+                    // The sensor accepted our first packet: remember this pacing.
+                    ScoutLog.println("QK" + paceIndex + ":" + linkTries);
+                    try { Application.Storage.setValue("keksPace", paceIndex); } catch (e) { }
+                }
                 keksDeferredAck = [value.size(), ackStatus, ackRound, expectedRound, keksRxCount, freshKeksState];
                 return;
             }
@@ -2482,7 +2845,17 @@ class ScoutView extends WatchUi.View {
                 ":" + ackStatus + ":" + ackRound +
                 ":" + expectedRound + ":" + keksRxCount +
                 ":" + freshKeksState);
-            if (ackStatus != 0) { noteDebug("0A ERR s" + ackStatus + " p" + ackRound); }
+            ScoutLog.println("QJ" + ackStatus + ":" + (System.getTimer() - keksRoundFrameDoneMs) + ":" +
+                (System.getTimer() - keksWriteScheduler.commandSentMs));
+            if (ackStatus != 0) {
+                noteDebug("0A ERR s" + ackStatus + " p" + ackRound);
+                retryRounds(ackStatus, ackRound);
+            }
+            return;
+        }
+        if (opcode == 0x0A && value.size() == 3 && (value[1] & 0xFF) == 0) {
+            // Round acknowledgement that arrived after the data: not an error.
+            ScoutLog.println("QJlate:" + (value[2] & 0xFF) + ":" + freshKeksState);
             return;
         }
         ScoutLog.println("KI" + opcode + ":" + value.size() +
@@ -2490,6 +2863,13 @@ class ScoutView extends WatchUi.View {
 
         if (freshKeksState.equals("WAIT_CERT_A_HEADER") ||
             freshKeksState.equals("WAIT_CERT_B_HEADER")) {
+            if (opcode == 0x05 && continuedWithout05) {
+                // Late 05: go on if it says yes, otherwise stop.
+                ScoutLog.println("QM05-late:" + (value.size() > 1 ? value[1] & 0xFF : -1) + ":" +
+                    (value.size() > 2 ? value[2] & 0xFF : -1));
+                if (value.size() < 2 || (value[1] & 0xFF) != 1) { abortFreshKeks("sensor-authentication-rejected"); }
+                return;
+            }
             var expectedWhich = freshKeksState.equals("WAIT_CERT_A_HEADER") ? 0 : 1;
             if (value.size() != 7 || opcode != 0x0B ||
                 (value[1] & 0xFF) != 0 || (value[2] & 0xFF) != expectedWhich) {
@@ -2502,6 +2882,11 @@ class ScoutView extends WatchUi.View {
                 return;
             }
             keksWatchdog.stop();
+            if (continuedWithout05) {
+                ScoutLog.println("QM05-lost-but-accepted");
+                continuedWithout05 = false;
+                g7Authenticated = true;
+            }
             keksRxBuffer = new [remoteSize]b;
             keksRxCount = 0;
             if (expectedWhich == 0) {
@@ -2512,6 +2897,10 @@ class ScoutView extends WatchUi.View {
                 queueKeks(freshKeksPartB, null, "CERT_B_DATA");
             }
             scanStatus = expectedWhich == 0 ? "KSEND CERT-A" : "KSEND CERT-B";
+            var early = earlyCert;
+            earlyCert = null;
+            ScoutLog.println("QE" + expectedWhich + ":" + (early == null ? 0 : early.size()) + "/" + remoteSize);
+            if (early != null) { handleFreshKeksExtraData(early); }
             return;
         }
 
@@ -2524,8 +2913,13 @@ class ScoutView extends WatchUi.View {
             keksWatchdog.start(MATH_TIMEOUT_MS);
             freshKeksState = "SIGNING";
             scanStatus = "KEKS CALC";
-            mathRunner().enqueue(new KeksSignTask(freshKeksPrivateScalar, value.slice(2, 18), null),
-                "SIGN_CHALLENGE");
+            // With the prepared pair the signature takes ~0.2 s instead of ~4 s (the sensor waits ~3.2 s).
+            var nonce = preparedNonce;
+            preparedNonce = null;
+            ScoutLog.println("QO" + (nonce != null));
+            mathRunner().enqueue(nonce != null ?
+                new KeksNonceSignTask(freshKeksPrivateScalar, value.slice(2, 18), nonce) :
+                new KeksSignTask(freshKeksPrivateScalar, value.slice(2, 18), null), "SIGN_CHALLENGE");
             return;
         }
 
@@ -2534,7 +2928,15 @@ class ScoutView extends WatchUi.View {
                 g7Authenticated = (value[1] & 0xFF) == 1;
             }
             ScoutLog.println("K8" + value.size() +
-                ":" + g7Authenticated);
+                ":" + g7Authenticated + ":" + opcode);
+            // 08 = bonding finished according to the sensor; trusted only if the watch agrees.
+            var linkBonded = false;
+            try { linkBonded = device != null && device.isBonded(); } catch (e8) { linkBonded = false; }
+            if (opcode == 0x08 && linkBonded) {
+                g7Bonded = true;
+                finishFreshKeks("sensor-bond-confirmed");
+                enableCharacteristicIndications(device, UUID_CONTROL, "CONTROL", 0x02);
+            }
             return;
         }
 
@@ -2542,7 +2944,8 @@ class ScoutView extends WatchUi.View {
             freshKeksState.equals("WAIT_BOND_TRIGGER")) {
             var bondSignal = (value.size() == 2 && bytesEqual(value, [0x06,0x19]b)) ||
                 (value.size() == 3 && bytesEqual(value, [0xFF,0x06,0x01]b)) ||
-                (value.size() == 2 && bytesEqual(value, [0x06,0x00]b));
+                (value.size() == 2 && bytesEqual(value, [0x06,0x00]b)) ||
+                (value.size() == 2 && bytesEqual(value, [0x06,0x01]b)); // current G7 sensors (seen in xDrip4iOS)
             if (bondSignal) {
                 var markerArrivedBeforeTimeExtended = freshKeksState.equals("WAIT_POST_CHALLENGE");
                 keksWatchdog.stop();
@@ -2554,15 +2957,24 @@ class ScoutView extends WatchUi.View {
                     enableCharacteristicIndications(device, UUID_CONTROL, "CONTROL", 0x02);
                     return;
                 }
-                if (!requestBond()) {
-                    abortFreshKeks("ble-bond-request-failed");
-                    return;
-                }
+                // Two possible endings (xDrip4iOS):
+                //  06 00 -> write 07, then request the BLE bond once that write is acknowledged;
+                //  06 01 and the others -> no 07, request the BLE bond at once.
+                // The key is saved here already: the sensor accepted the proof of possession.
+                var wantsBondRequest = value.size() == 2 && bytesEqual(value, [0x06,0x00]b);
+                ScoutLog.println("QB" + bytesToHex(value) + ":" + wantsBondRequest);
+                persistSharedKey();
+                bondTries = 0;
                 freshKeksState = "WAIT_BLE_BOND";
                 scanStatus = "KWAIT BOND";
                 keksWatchdog.start(30000);
                 if (markerArrivedBeforeTimeExtended) {
                     queueKeks(null, [0x06,0x19]b, "TIME_EXTENDED_AFTER_BOND_TRIGGER");
+                }
+                if (wantsBondRequest) {
+                    queueKeks(null, [0x07]b, "BOND_REQUEST");
+                } else {
+                    bondStep();
                 }
                 return;
             }
@@ -3031,20 +3443,6 @@ class ScoutView extends WatchUi.View {
         return ScoutClock.get().remainingMs("connection");
     }
 
-    static function drawStatusText(dc, centerX, y, maxWidth, text) {
-        var fonts = retryRemainingMs() >= 0 ?
-            [Graphics.FONT_TINY, Graphics.FONT_XTINY] :
-            [Graphics.FONT_SMALL, Graphics.FONT_TINY, Graphics.FONT_XTINY];
-        var font = fonts[fonts.size() - 1];
-        for (var i = 0; i < fonts.size(); i += 1) {
-            if (dc.getTextWidthInPixels(text, fonts[i]) <= maxWidth) {
-                font = fonts[i];
-                break;
-            }
-        }
-        dc.drawText(centerX, y, font, text, Graphics.TEXT_JUSTIFY_CENTER);
-    }
-
     static function statusTextForUi() {
         if (sessionTerminal) { return scanStatus; }
         if (connectionInFlight) { return "CONNECTING"; }
@@ -3067,39 +3465,6 @@ class ScoutView extends WatchUi.View {
             return "DISPLAY ONLY";
         }
         return scanStatus;
-    }
-
-    static function statusRowText() {
-        var text = statusTextForUi();
-        var age = effectiveGlucoseAgeSeconds();
-        if (glucoseHasValue && age >= 0) {
-            if (age < 60) {
-                text += "  <1m";
-            } else if (age >= 3600) {
-                text += "  " + (age / 3600).toNumber() + "h";
-            } else {
-                text += "  " + (age / 60).toNumber() + "m";
-            }
-        }
-        return text;
-    }
-
-    static function drawTrendIndicator(dc, x, y) {
-        var middleY = y + 7;
-        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_BLACK);
-        if (glucoseTrendDirection > 0) {
-            dc.drawLine(x, middleY + 5, x, middleY - 4);
-            dc.drawLine(x, middleY - 4, x - 4, middleY);
-            dc.drawLine(x, middleY - 4, x + 4, middleY);
-        } else if (glucoseTrendDirection < 0) {
-            dc.drawLine(x, middleY - 4, x, middleY + 5);
-            dc.drawLine(x, middleY + 5, x - 4, middleY + 1);
-            dc.drawLine(x, middleY + 5, x + 4, middleY + 1);
-        } else {
-            dc.drawLine(x - 5, middleY, x + 4, middleY);
-            dc.drawLine(x + 4, middleY, x, middleY - 3);
-            dc.drawLine(x + 4, middleY, x, middleY + 3);
-        }
     }
 
     static const UI_REFRESH_MS = 1000;
@@ -3212,29 +3577,78 @@ class ScoutView extends WatchUi.View {
             ":" + (device != null && device.isConnected()));
     }
 
-    function onUpdate(dc) {
-        var width = dc.getWidth();
-        var height = dc.getHeight();
-        var centerX = width / 2;
+    // Page 0 shows only the glucose number, as large as the screen allows. Page 1 shows everything else.
+    static var page = 0;
+    static var bigFont = null;
 
+    static function turnPage() {
+        if (!dashboardShown) { return false; }
+        page = page == 0 ? 1 : 0;
+        WatchUi.requestUpdate();
+        return true;
+    }
+
+    function onUpdate(dc) {
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_BLACK);
         dc.clear();
-
-        var showValue = hasCurrentGlucose();
-        dc.setColor(showValue ? Graphics.COLOR_RED : Graphics.COLOR_WHITE, Graphics.COLOR_BLACK);
-        dc.drawText(centerX, height * 0.07, Graphics.FONT_NUMBER_HOT,
-            showValue ? ("" + glucoseValue) : "--", Graphics.TEXT_JUSTIFY_CENTER);
-
-        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_BLACK);
-        dc.drawText(centerX - 8, height * 0.32, Graphics.FONT_SMALL,
-            "mg/dL", Graphics.TEXT_JUSTIFY_CENTER);
-        if (showValue && previousGlucoseValue >= 0) {
-            drawTrendIndicator(dc, centerX + 35, height * 0.32);
+        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
+        if (page == 0) {
+            drawBig(dc, dc.getWidth(), dc.getHeight());
+        } else {
+            drawDetails(dc, dc.getWidth(), dc.getHeight());
         }
+    }
 
-        dc.drawLine(width * 0.22, height * 0.46, width * 0.78, height * 0.46);
-        dc.drawText(centerX, height * 0.49, Graphics.FONT_NUMBER_MILD,
-            timestamp(), Graphics.TEXT_JUSTIFY_CENTER);
-        drawStatusText(dc, centerX, height * 0.71, width * 0.72, statusRowText());
+    // The widest digits that still leave room for three of them.
+    static function pickBigFont(dc) {
+        var fonts = [Graphics.FONT_NUMBER_MEDIUM, Graphics.FONT_NUMBER_HOT, Graphics.FONT_NUMBER_THAI_HOT];
+        if (dc.getWidth() >= 240) {
+            try { fonts.add(WatchUi.loadResource(Rez.Fonts.GiantDigits)); } catch (e) { }
+        }
+        var best = Graphics.FONT_NUMBER_MILD;
+        var bestWidth = 0;
+        for (var i = 0; i < fonts.size(); i += 1) {
+            var width = dc.getTextWidthInPixels("000", fonts[i]);
+            if (width <= dc.getWidth() * 0.9 && width > bestWidth) {
+                best = fonts[i];
+                bestWidth = width;
+            }
+        }
+        return best;
+    }
+
+    function drawBig(dc, w, h) {
+        if (bigFont == null) { bigFont = pickBigFont(dc); }
+        var showValue = hasCurrentGlucose();
+        dc.drawText(w / 2, showValue ? h * 0.5 : h * 0.46, bigFont, showValue ? "" + glucoseValue : "--",
+            Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        if (!showValue) { fitted(dc, h * 0.82, w * 0.68, statusTextForUi()); }
+    }
+
+    function drawDetails(dc, w, h) {
+        var showValue = hasCurrentGlucose();
+        var clock = System.getClockTime();
+        fitted(dc, h * 0.13, w * 0.55, twoDigits(clock.hour) + ":" + twoDigits(clock.min));
+        fitted(dc, h * 0.27, w * 0.80, (showValue ? "" + glucoseValue : "--") + " mg/dL");
+        var trend = "--";
+        if (showValue && previousGlucoseValue >= 0) {
+            trend = glucoseTrendDirection > 0 ? "rising" : (glucoseTrendDirection < 0 ? "falling" : "steady");
+        }
+        fitted(dc, h * 0.39, w * 0.88, "trend " + trend);
+        var read = "last reading --";
+        var age = effectiveGlucoseAgeSeconds();
+        if (glucoseHasValue && age >= 0) {
+            var at = Gregorian.info(new Time.Moment(Time.now().value() - age.toNumber()), Time.FORMAT_SHORT);
+            read = "last reading " + twoDigits(at.hour) + ":" + twoDigits(at.min);
+        }
+        fitted(dc, h * 0.51, w * 0.92, read);
+        fitted(dc, h * 0.63, w * 0.88, statusTextForUi());
+        fitted(dc, h * 0.75, w * 0.78, targetName.length() > 0 ? targetName : "no sensor yet");
+        fitted(dc, h * 0.87, w * 0.55, "battery " + System.getSystemStats().battery.toNumber() + "%");
+    }
+
+    function fitted(dc, y, maxWidth, text) {
+        var font = dc.getTextWidthInPixels(text, Graphics.FONT_TINY) <= maxWidth ? Graphics.FONT_TINY : Graphics.FONT_XTINY;
+        dc.drawText(dc.getWidth() / 2, y, font, text, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
     }
 }

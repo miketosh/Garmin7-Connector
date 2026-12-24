@@ -1,4 +1,5 @@
 using Toybox.Cryptography;
+using Toybox.System;
 
 // P-256 support for the xDrip KEKS port.
 //
@@ -170,9 +171,104 @@ class KeksP256 {
         return out;
     }
 
-    static function pMul(a, b) { return montMul(a, b, FIELD_P, 1l); }
-    static function toMontP(a) { return montMul(a, R2_P, FIELD_P, 1l); }
-    static function fromMontP(a) { return montMul(a, ONE, FIELD_P, 1l); }
+    // Unrolled path; checkFast() turns it off if it does not match the generic one on this watch.
+    static var fast = true;
+
+    static function pMul(a, b) { return fast ? fMul(a, b) : montMul(a, b, FIELD_P, 1l); }
+    static function toMontP(a) { return pMul(a, R2_P); }
+    static function fromMontP(a) { return pMul(a, ONE); }
+    // Fully unrolled Montgomery product modulo p (R = 2^270, 30-bit limbs, same as montMul).
+    // p = 2^256 - 2^224 + 2^192 + 2^96 - 1, so m*p is four shifts: limb +3 (<<6), +6 (<<12),
+    // +7 (-<<14), +8 (<<16). For the -<<14, 2^44 is added to the same limb and 2^14 taken from the
+    // next one, so every column stays >= 0. Column 7 is split in two: 8 full products do not fit in
+    // 63 bits. On a fenix 7: 36 ms for montMul, about 8 ms for this one.
+    static function fMul(a, b) {
+        spent += 1;
+        var a0 = a[0];
+        var a1 = a[1];
+        var a2 = a[2];
+        var a3 = a[3];
+        var a4 = a[4];
+        var a5 = a[5];
+        var a6 = a[6];
+        var a7 = a[7];
+        var a8 = a[8];
+        var b0 = b[0];
+        var b1 = b[1];
+        var b2 = b[2];
+        var b3 = b[3];
+        var b4 = b[4];
+        var b5 = b[5];
+        var b6 = b[6];
+        var b7 = b[7];
+        var b8 = b[8];
+        var c = a0 * b0;
+        var m0 = c & 0x3FFFFFFFl;
+        c = a0 * b1 + a1 * b0 + (c >> 30);
+        var m1 = c & 0x3FFFFFFFl;
+        c = a0 * b2 + a1 * b1 + a2 * b0 + (c >> 30);
+        var m2 = c & 0x3FFFFFFFl;
+        c = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + (c >> 30) + (m0 << 6);
+        var m3 = c & 0x3FFFFFFFl;
+        c = a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0 + (c >> 30) + (m1 << 6);
+        var m4 = c & 0x3FFFFFFFl;
+        c = a0 * b5 + a1 * b4 + a2 * b3 + a3 * b2 + a4 * b1 + a5 * b0 + (c >> 30) + (m2 << 6);
+        var m5 = c & 0x3FFFFFFFl;
+        c = a0 * b6 + a1 * b5 + a2 * b4 + a3 * b3 + a4 * b2 + a5 * b1 + a6 * b0 + (c >> 30) + (m3 << 6) + (m0 << 12);
+        var m6 = c & 0x3FFFFFFFl;
+        var w = a4 * b3 + a5 * b2 + a6 * b1 + a7 * b0;
+        c = a0 * b7 + a1 * b6 + a2 * b5 + a3 * b4 + (w & 0x3FFFFFFFl) + (c >> 30) + (m4 << 6) + (m1 << 12) + 17592186044416l - (m0 << 14);
+        var m7 = c & 0x3FFFFFFFl;
+        c = a0 * b8 + a1 * b7 + a2 * b6 + a3 * b5 + a4 * b4 + a5 * b3 + a6 * b2 + a7 * b1 + a8 * b0 + (w >> 30) + (c >> 30) + (m5 << 6) + (m2 << 12) + (m0 << 16) + 17592186028032l - (m1 << 14);
+        var m8 = c & 0x3FFFFFFFl;
+        c = a1 * b8 + a2 * b7 + a3 * b6 + a4 * b5 + a5 * b4 + a6 * b3 + a7 * b2 + a8 * b1 + (c >> 30) + (m6 << 6) + (m3 << 12) + (m1 << 16) + 17592186028032l - (m2 << 14);
+        var r0 = c & 0x3FFFFFFFl;
+        c = a2 * b8 + a3 * b7 + a4 * b6 + a5 * b5 + a6 * b4 + a7 * b3 + a8 * b2 + (c >> 30) + (m7 << 6) + (m4 << 12) + (m2 << 16) + 17592186028032l - (m3 << 14);
+        var r1 = c & 0x3FFFFFFFl;
+        c = a3 * b8 + a4 * b7 + a5 * b6 + a6 * b5 + a7 * b4 + a8 * b3 + (c >> 30) + (m8 << 6) + (m5 << 12) + (m3 << 16) + 17592186028032l - (m4 << 14);
+        var r2 = c & 0x3FFFFFFFl;
+        c = a4 * b8 + a5 * b7 + a6 * b6 + a7 * b5 + a8 * b4 + (c >> 30) + (m6 << 12) + (m4 << 16) + 17592186028032l - (m5 << 14);
+        var r3 = c & 0x3FFFFFFFl;
+        c = a5 * b8 + a6 * b7 + a7 * b6 + a8 * b5 + (c >> 30) + (m7 << 12) + (m5 << 16) + 17592186028032l - (m6 << 14);
+        var r4 = c & 0x3FFFFFFFl;
+        c = a6 * b8 + a7 * b7 + a8 * b6 + (c >> 30) + (m8 << 12) + (m6 << 16) + 17592186028032l - (m7 << 14);
+        var r5 = c & 0x3FFFFFFFl;
+        c = a7 * b8 + a8 * b7 + (c >> 30) + (m7 << 16) + 17592186028032l - (m8 << 14);
+        var r6 = c & 0x3FFFFFFFl;
+        c = a8 * b8 + (c >> 30) + (m8 << 16) - 16384l;
+        var r7 = c & 0x3FFFFFFFl;
+        var out = [r0, r1, r2, r3, r4, r5, r6, r7, c >> 30];
+        if (out[8] >= 65535l && compare(out, FIELD_P) >= 0) { subInPlace(out, FIELD_P); }
+        return out;
+    }
+
+    // Compares the unrolled path with the generic one, once at startup (log line QX).
+    static function checkFast() {
+        fast = true;
+        var a = randomScalar();
+        var b = randomScalar();
+        if (a == null || b == null) { fast = false; return "no-random"; }
+        var big = [1073741822l,1073741823l,1073741823l,63l,0l,0l,4096l,1073725440l,65535l];
+        var t0 = System.getTimer();
+        var slow = montMul(a, b, FIELD_P, 1l);
+        var t1 = System.getTimer();
+        var quick = fMul(a, b);
+        quick = fMul(a, b);
+        quick = fMul(a, b);
+        quick = fMul(a, b);
+        var t2 = System.getTimer();
+        var ok = compare(quick, slow) == 0 &&
+            compare(fMul(big, big), montMul(big, big, FIELD_P, 1l)) == 0 &&
+            compare(fMul(big, b), montMul(big, b, FIELD_P, 1l)) == 0;
+        var t3 = System.getTimer();
+        var inv = new KeksInverse(b, FIELD_P);
+        for (var i = 0; i < 40 && !inv.done; i += 1) { inv.step(64); }
+        var t4 = System.getTimer();
+        ok = ok && inv.result != null && isOne(fMul(fMul(b, R2_P), inv.result));
+        fast = ok;
+        return ok + ":" + (t1 - t0) + ":" + (t2 - t1) + "/4:" + (t4 - t3);
+    }
+
 
     // Normal-form (a * b) mod q: (ab/R) * R^2 / R.
     static function mulModQ(a, b) {
@@ -533,7 +629,7 @@ class KeksP256 {
 // in bounded slices. About 768 micro-steps for 256-bit operands; each costs a
 // few hundred VM instructions, so a full inverse is far cheaper than the
 // ~270-product Fermat exponentiation it replaces.
-class KeksInverse {
+class KeksSlowInverse {
     var u;
     var v;
     var x1;
@@ -586,5 +682,163 @@ class KeksInverse {
         }
         KeksP256.spent += steps / 2 + 1;
         return done;
+    }
+}
+
+// Modular inverse by "safegcd" (Bernstein-Yang) in blocks of 30 steps, the method used by modinv32 in
+// libsecp256k1: the 30 steps run on small integers, then f, g, d, e are updated once. 30-bit limbs,
+// sign in the last one. On a fenix 7 it takes about 240 ms; KeksSlowInverse took about 5 s.
+class KeksInverse {
+    var f;
+    var g;
+    var d;
+    var e;
+    var m;
+    var mInv;
+    var eta;
+    var done;
+    var result;
+    var slow = null;
+
+    function initialize(a, modulus) {
+        m = modulus;
+        done = false;
+        result = null;
+        if (a == null || KeksP256.isZero(a) || KeksP256.compare(a, modulus) >= 0) {
+            done = true;
+            return;
+        }
+        if (!KeksP256.fast) {
+            slow = new KeksSlowInverse(a, modulus);
+            return;
+        }
+        f = KeksP256.copy(modulus);
+        g = KeksP256.copy(a);
+        d = KeksP256.zero();
+        e = KeksP256.small(1);
+        eta = -1;
+        // 1/m mod 2^30: the low limb of p is -1; for q it is 2^30 - Q_NPRIME.
+        mInv = modulus[0] == 0x3FFFFFFFl ? 0x3FFFFFFFl : 0x40000000l - KeksP256.Q_NPRIME;
+    }
+
+    function step(maxSteps) {
+        if (done) { return true; }
+        if (slow != null) {
+            done = slow.step(maxSteps);
+            result = slow.result;
+            return done;
+        }
+        block();
+        KeksP256.spent += 2;
+        return done;
+    }
+
+    function block() {
+        var h = eta;
+        var x = f[0].toNumber();
+        var y = g[0].toNumber();
+        var u = 1;
+        var v = 0;
+        var q = 0;
+        var r = 1;
+        var s;
+        for (var i = 0; i < 30; i += 1) {
+            if ((y & 1) != 0) {
+                if (h < 0) {
+                    h = -h;
+                    s = x; x = y; y = -s;
+                    s = u; u = q; q = -s;
+                    s = v; v = r; r = -s;
+                }
+                y += x;
+                q += u;
+                r += v;
+            }
+            h -= 1;
+            y = y / 2;
+            u += u;
+            v += v;
+        }
+        eta = h;
+        var ul = u.toLong();
+        var vl = v.toLong();
+        var ql = q.toLong();
+        var rl = r.toLong();
+
+        // d, e stay in (-2m, m); kd, ke make the low 30 bits zero.
+        var kd = 0l;
+        var ke = 0l;
+        if (d[8] < 0l) { kd = ul; ke = ql; }
+        if (e[8] < 0l) { kd += vl; ke += rl; }
+        var di = d[0];
+        var ei = e[0];
+        var cd = ul * di + vl * ei;
+        var ce = ql * di + rl * ei;
+        kd -= (mInv * (cd & 0x3FFFFFFFl) + kd) & 0x3FFFFFFFl;
+        ke -= (mInv * (ce & 0x3FFFFFFFl) + ke) & 0x3FFFFFFFl;
+        var mi = m[0];
+        cd = (cd + mi * kd) >> 30;
+        ce = (ce + mi * ke) >> 30;
+        var fi = f[0];
+        var gi = g[0];
+        var cf = (ul * fi + vl * gi) >> 30;
+        var cg = (ql * fi + rl * gi) >> 30;
+        for (var k = 1; k < 9; k += 1) {
+            di = d[k];
+            ei = e[k];
+            mi = m[k];
+            fi = f[k];
+            gi = g[k];
+            cd += ul * di + vl * ei + mi * kd;
+            ce += ql * di + rl * ei + mi * ke;
+            cf += ul * fi + vl * gi;
+            cg += ql * fi + rl * gi;
+            d[k - 1] = cd & 0x3FFFFFFFl;
+            e[k - 1] = ce & 0x3FFFFFFFl;
+            f[k - 1] = cf & 0x3FFFFFFFl;
+            g[k - 1] = cg & 0x3FFFFFFFl;
+            cd = cd >> 30;
+            ce = ce >> 30;
+            cf = cf >> 30;
+            cg = cg >> 30;
+        }
+        d[8] = cd;
+        e[8] = ce;
+        f[8] = cf;
+        g[8] = cg;
+        if (KeksP256.isZero(g)) { finish(); }
+    }
+
+    // g = 0: f = +1 or -1, and the inverse is d with the sign of f, brought back to [0, m).
+    function finish() {
+        done = true;
+        var negative = f[8] < 0l;
+        if (negative) { negateSigned(f); }
+        if (!KeksP256.isOne(f)) { return; }
+        if (d[8] < 0l) { addSigned(d, m); }
+        if (negative) { negateSigned(d); }
+        if (d[8] < 0l) { addSigned(d, m); }
+        if (KeksP256.compare(d, m) >= 0) { KeksP256.subInPlace(d, m); }
+        result = d;
+    }
+
+    function negateSigned(a) {
+        var c = 0l;
+        for (var i = 0; i < 8; i += 1) {
+            c -= a[i];
+            a[i] = c & 0x3FFFFFFFl;
+            c = c >> 30;
+        }
+        a[8] = c - a[8];
+    }
+
+    function addSigned(a, b) {
+        var c = 0l;
+        for (var i = 0; i < 8; i += 1) {
+            c += a[i] + b[i];
+            a[i] = c & 0x3FFFFFFFl;
+            c = c >> 30;
+        }
+        a[8] = c + a[8] + b[8];
     }
 }

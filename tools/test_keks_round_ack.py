@@ -103,17 +103,15 @@ class KeksRoundAckRegressionTests(unittest.TestCase):
         self.assertLess(ack_queue, parse)
         self.assertIn("System.getTimer() - keksRoundAckAtMs", method)
 
-    def test_ble_auth_callback_handles_keks_before_backlight_and_ui(self):
+    def test_ble_auth_callback_handles_keks_before_ui(self):
         source = SOURCE.read_text(encoding="utf-8")
         start = source.index("function onCharacteristicChanged(characteristic, value)")
         end = source.index("function onDescriptorWrite(descriptor, status)", start)
         callback = source[start:end]
 
         protocol = callback.index("ScoutView.handleFreshKeksAuthMessage(value);")
-        backlight = callback.index("ScoutView.lightBacklight();", protocol)
-        update = callback.index("WatchUi.requestUpdate();", backlight)
-        self.assertLess(protocol, backlight)
-        self.assertLess(backlight, update)
+        update = callback.index("WatchUi.requestUpdate();", protocol)
+        self.assertLess(protocol, update)
 
 
 
